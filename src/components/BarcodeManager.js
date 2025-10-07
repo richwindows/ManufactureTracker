@@ -12,7 +12,9 @@ export default function BarcodeManager({ onBarcodeAdded }) {
   const [endDate, setEndDate] = useState('');
   const [message, setMessage] = useState({ type: '', text: '' });
   const [loading, setLoading] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false); // 防止重复提交
   const inputRef = useRef(null);
+  const lastSubmissionRef = useRef(null); // 记录最后提交时间
 
   // 可选择的状态列表
   const statusOptions = [
@@ -22,6 +24,54 @@ export default function BarcodeManager({ onBarcodeAdded }) {
     '部分出库',
     '已出库'
   ];
+
+  // 带超时和重试的 fetch 函数
+  const fetchWithRetry = async (url, options = {}, maxRetries = 3, timeout = 10000) => {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeout);
+        
+        const response = await fetch(url, {
+          ...options,
+          signal: controller.signal
+        });
+        
+        clearTimeout(timeoutId);
+        
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+        
+        return response;
+      } catch (error) {
+        console.error(`Fetch attempt ${attempt} failed:`, {
+          url,
+          error: error.message,
+          attempt,
+          maxRetries,
+          timestamp: new Date().toISOString()
+        });
+        
+        if (attempt === maxRetries) {
+          throw error;
+        }
+        
+        // 指数退避：等待时间递增
+        const waitTime = Math.min(1000 * Math.pow(2, attempt - 1), 5000);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
+      }
+    }
+  };
+
+  // 防抖函数
+  const debounce = (func, delay) => {
+    let timeoutId;
+    return (...args) => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => func.apply(this, args), delay);
+    };
+  };
 
   useEffect(() => {
     // 设置默认日期为今天
@@ -40,15 +90,20 @@ export default function BarcodeManager({ onBarcodeAdded }) {
   // 获取最近的条码记录
   const fetchRecentBarcodes = async () => {
     try {
-      const response = await fetch('/api/barcodes?action=recent&limit=10');
+      const response = await fetchWithRetry('/api/barcodes?action=recent&limit=10');
       const data = await response.json();
       setRecentBarcodes(data);
     } catch (error) {
-      console.error('Error fetching recent barcodes:', error);
+      console.error('Error fetching recent barcodes:', {
+        error: error.message,
+        stack: error.stack,
+        timestamp: new Date().toISOString(),
+        action: 'fetchRecentBarcodes'
+      });
     }
   };
 
-  // 添加条码
+  // 添加条码 - 带防抖和重试机制
   const addBarcode = async (e) => {
     e.preventDefault();
     
@@ -62,10 +117,41 @@ export default function BarcodeManager({ onBarcodeAdded }) {
       return;
     }
 
+    // 防止重复提交 - 检查是否正在提交或距离上次提交时间太短
+    const now = Date.now();
+    if (isSubmitting) {
+      console.warn('Submission blocked: already submitting', {
+        barcode: barcode.trim(),
+        timestamp: new Date().toISOString()
+      });
+      return;
+    }
+
+    if (lastSubmissionRef.current && (now - lastSubmissionRef.current) < 1000) {
+      console.warn('Submission blocked: too frequent', {
+        barcode: barcode.trim(),
+        timeSinceLastSubmission: now - lastSubmissionRef.current,
+        timestamp: new Date().toISOString()
+      });
+      showMessage('error', '提交过于频繁，请稍后再试');
+      return;
+    }
+
     setLoading(true);
+    setIsSubmitting(true);
+    lastSubmissionRef.current = now;
     
+    const submissionData = {
+      barcode: barcode.trim(),
+      status: selectedStatus,
+      timestamp: new Date().toISOString(),
+      userAgent: navigator.userAgent
+    };
+
     try {
-      const response = await fetch('/api/barcodes', {
+      console.log('Starting barcode submission:', submissionData);
+      
+      const response = await fetchWithRetry('/api/barcodes', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -78,25 +164,49 @@ export default function BarcodeManager({ onBarcodeAdded }) {
 
       const data = await response.json();
 
-      if (response.ok) {
-        showMessage('success', `条码添加成功！状态: ${selectedStatus}`);
-        setBarcode('');
-        fetchRecentBarcodes();
-        if (onBarcodeAdded) {
-          onBarcodeAdded();
-        }
-        // 重新聚焦到输入框
-        if (inputRef.current) {
-          inputRef.current.focus();
-        }
-      } else {
-        showMessage('error', data.error || '添加失败');
+      console.log('Barcode submission successful:', {
+        ...submissionData,
+        responseData: data,
+        success: true
+      });
+
+      showMessage('success', `条码添加成功！状态: ${selectedStatus}`);
+      setBarcode('');
+      fetchRecentBarcodes();
+      if (onBarcodeAdded) {
+        onBarcodeAdded();
+      }
+      // 重新聚焦到输入框
+      if (inputRef.current) {
+        inputRef.current.focus();
       }
     } catch (error) {
-      console.error('Error adding barcode:', error);
-      showMessage('error', '网络错误');
+      console.error('Barcode submission failed:', {
+        ...submissionData,
+        error: error.message,
+        stack: error.stack,
+        success: false
+      });
+      
+      // 根据错误类型显示不同的错误消息
+      let errorMessage = '添加失败';
+      if (error.name === 'AbortError') {
+        errorMessage = '请求超时，请检查网络连接';
+      } else if (error.message.includes('HTTP 4')) {
+        errorMessage = '请求格式错误，请重试';
+      } else if (error.message.includes('HTTP 5')) {
+        errorMessage = '服务器错误，请稍后重试';
+      } else if (error.message.includes('Failed to fetch')) {
+        errorMessage = '网络连接失败，请检查网络';
+      }
+      
+      showMessage('error', errorMessage);
     } finally {
       setLoading(false);
+      // 延迟重置提交状态，防止过于频繁的提交
+      setTimeout(() => {
+        setIsSubmitting(false);
+      }, 1000);
     }
   };
 
@@ -114,12 +224,18 @@ export default function BarcodeManager({ onBarcodeAdded }) {
     }
 
     try {
-      const response = await fetch(`/api/barcodes?action=date-count&date=${selectedDate}`);
+      const response = await fetchWithRetry(`/api/barcodes?action=date-count&date=${selectedDate}`);
       const data = await response.json();
       showMessage('info', `${selectedDate} 的扫描数量: ${data.count}`);
     } catch (error) {
-      console.error('Error querying date count:', error);
-      showMessage('error', '查询失败');
+      console.error('Error querying date count:', {
+        error: error.message,
+        stack: error.stack,
+        selectedDate,
+        timestamp: new Date().toISOString(),
+        action: 'queryDateCount'
+      });
+      showMessage('error', '查询失败，请重试');
     }
   };
 
@@ -136,12 +252,19 @@ export default function BarcodeManager({ onBarcodeAdded }) {
     }
 
     try {
-      const response = await fetch(`/api/barcodes?action=range-count&startDate=${startDate}&endDate=${endDate}`);
+      const response = await fetchWithRetry(`/api/barcodes?action=range-count&startDate=${startDate}&endDate=${endDate}`);
       const data = await response.json();
       showMessage('info', `${startDate} 到 ${endDate} 的扫描数量: ${data.count}`);
     } catch (error) {
-      console.error('Error querying range count:', error);
-      showMessage('error', '查询失败');
+      console.error('Error querying range count:', {
+        error: error.message,
+        stack: error.stack,
+        startDate,
+        endDate,
+        timestamp: new Date().toISOString(),
+        action: 'queryRangeCount'
+      });
+      showMessage('error', '查询失败，请重试');
     }
   };
 

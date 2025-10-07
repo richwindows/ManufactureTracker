@@ -233,113 +233,93 @@ export async function GET(request) {
 
 // POST - 添加新条码
 export async function POST(request) {
+  const startTime = Date.now();
+  const requestId = Math.random().toString(36).substring(7);
+  
   try {
     const { barcode, device_id, status } = await request.json();
 
+    // Enhanced logging for request tracking
+    console.log('Barcode POST request started:', {
+      requestId,
+      barcode,
+      device_id,
+      status,
+      timestamp: new Date().toISOString(),
+      userAgent: request.headers.get('user-agent')
+    });
+
     // 验证条码格式
     if (!barcode || barcode.length < 1 || barcode.length > 100) {
+      console.warn('Invalid barcode format:', {
+        requestId,
+        barcode,
+        length: barcode?.length,
+        timestamp: new Date().toISOString()
+      });
       return NextResponse.json({ 
         error: 'Invalid barcode format. Must be 1-100 characters.' 
       }, { status: 400 });
     }
 
-    // 检查条码是否已存在
-    const { data: existingBarcode, error: checkError } = await supabase
-      .from('barcode_scans')
-      .select('id')
-      .eq('barcode_data', barcode)
-      .single();
-
-    if (checkError && checkError.code !== 'PGRST116') {
-      console.error('Error checking existing barcode:', checkError);
-      return NextResponse.json({ error: 'Failed to check existing barcode' }, { status: 500 });
-    }
-
-    // 根据状态映射到对应的时间字段和布尔字段（使用正确的字段名）
-    const statusMapping = {
-      '已排产': { timeField: 'status_1_time', boolField: 'status_1_scheduled' },
-      '已切割': { timeField: 'status_2_time', boolField: 'status_2_cut' }, 
-      '已清角': { timeField: 'status_3_time', boolField: 'status_3_cleaned' },
-      '已入库': { timeField: 'status_4_time', boolField: 'status_4_stored' },
-      '部分出库': { timeField: 'status_5_time', boolField: 'status_5_partial_out' },
-      '已出库': { timeField: 'status_6_time', boolField: 'status_6_shipped' }
-    };
-
     const selectedStatus = status || '已切割'; // 默认状态
-    const statusConfig = statusMapping[selectedStatus];
-    const currentTime = new Date().toISOString();
 
-    if (existingBarcode) {
-      // 如果条码已存在，更新状态
-      const updateData = {
-        updated_at: currentTime
-      };
+    // Use the new transaction-based RPC function
+    const { data: result, error: rpcError } = await supabase
+      .rpc('insert_barcode_with_transaction', {
+        p_barcode_data: barcode,
+        p_device_port: device_id || null,
+        p_status: selectedStatus
+      });
 
-      if (statusConfig) {
-        updateData[statusConfig.timeField] = currentTime;
-        updateData[statusConfig.boolField] = true;
+    if (rpcError) {
+      console.error('RPC function error:', {
+        requestId,
+        error: rpcError,
+        barcode,
+        device_id,
+        status: selectedStatus,
+        timestamp: new Date().toISOString()
+      });
+      
+      // Handle specific error types
+      if (rpcError.code === '23505') { // Unique constraint violation
+        return NextResponse.json({ 
+          error: 'Duplicate barcode submission detected. Please wait before submitting again.' 
+        }, { status: 409 });
       }
-
-      const { data: updatedBarcode, error: updateError } = await supabase
-        .from('barcode_scans')
-        .update(updateData)
-        .eq('id', existingBarcode.id)
-        .select()
-        .single();
-
-      if (updateError) {
-        console.error('Error updating barcode:', updateError);
-        return NextResponse.json({ error: 'Failed to update barcode' }, { status: 500 });
-      }
-
-      // 转换字段名以保持兼容性
-      const formattedBarcode = {
-        id: updatedBarcode.id,
-        barcode: updatedBarcode.barcode_data,
-        scannedAt: updatedBarcode.created_at,
-        device_port: updatedBarcode.device_port,
-        status: updatedBarcode.current_status || selectedStatus
-      };
-
-      return NextResponse.json(formattedBarcode, { status: 200 });
-    } else {
-      // 如果条码不存在，创建新记录
-      const insertData = {
-        barcode_data: barcode,
-        device_port: device_id || null,
-        created_at: currentTime,
-        updated_at: currentTime
-      };
-
-      if (statusConfig) {
-        insertData[statusConfig.timeField] = currentTime;
-        insertData[statusConfig.boolField] = true;
-      }
-
-      const { data: newBarcode, error: createError } = await supabase
-        .from('barcode_scans')
-        .insert(insertData)
-        .select()
-        .single();
-
-      if (createError) {
-        console.error('Error creating barcode:', createError);
-        return NextResponse.json({ error: 'Failed to create barcode' }, { status: 500 });
-      }
-
-      // 转换字段名以保持兼容性
-      const formattedBarcode = {
-        id: newBarcode.id,
-        barcode: newBarcode.barcode_data,
-        scannedAt: newBarcode.created_at,
-        device_port: newBarcode.device_port,
-        status: newBarcode.current_status || selectedStatus
-      };
-
-      return NextResponse.json(formattedBarcode, { status: 201 });
+      
+      return NextResponse.json({ 
+        error: 'Database operation failed. Please try again.' 
+      }, { status: 500 });
     }
+
+    const processingTime = Date.now() - startTime;
+    
+    console.log('Barcode operation completed successfully:', {
+      requestId,
+      result,
+      processingTime: `${processingTime}ms`,
+      timestamp: new Date().toISOString()
+    });
+
+    // Return the result with appropriate status code
+    const statusCode = result.operation === 'created' ? 201 : 200;
+    return NextResponse.json(result, { status: statusCode });
+
   } catch (error) {
-    console.error('Error creating barcode:', error);
-    return NextResponse.json({ error: 'Failed to create barcode' }, { status: 500 });
+    const processingTime = Date.now() - startTime;
+    
+    console.error('Barcode POST request failed:', {
+      requestId,
+      error: error.message,
+      stack: error.stack,
+      processingTime: `${processingTime}ms`,
+      timestamp: new Date().toISOString()
+    });
+    
+    return NextResponse.json({ 
+      error: 'Internal server error. Please try again later.' 
+    }, { status: 500 });
   }
 }
