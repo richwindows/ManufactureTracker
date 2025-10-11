@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react';
 import ModulePermissionGuard, { MODULE_PERMISSIONS } from './ModulePermissionGuard';
+import offlineQueue from '../lib/offlineQueue';
 
 export default function BarcodeManager({ onBarcodeAdded }) {
   const [barcode, setBarcode] = useState('');
@@ -13,6 +14,8 @@ export default function BarcodeManager({ onBarcodeAdded }) {
   const [message, setMessage] = useState({ type: '', text: '' });
   const [loading, setLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false); // 防止重复提交
+  const [queueStats, setQueueStats] = useState({ totalItems: 0 }); // 离线队列统计
+  const [isOnline, setIsOnline] = useState(navigator.onLine); // 网络状态
   const inputRef = useRef(null);
   const lastSubmissionRef = useRef(null); // 记录最后提交时间
 
@@ -85,6 +88,29 @@ export default function BarcodeManager({ onBarcodeAdded }) {
     if (inputRef.current) {
       inputRef.current.focus();
     }
+
+    // 初始化离线队列
+    offlineQueue.init();
+    
+    // 监听队列变化
+    const handleQueueChange = (stats) => {
+      setQueueStats(stats);
+    };
+    offlineQueue.addListener(handleQueueChange);
+
+    // 监听网络状态变化
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    // 清理函数
+    return () => {
+      offlineQueue.removeListener(handleQueueChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
 
   // 获取最近的条码记录
@@ -188,19 +214,35 @@ export default function BarcodeManager({ onBarcodeAdded }) {
         success: false
       });
       
+      // 将失败的扫描添加到离线队列
+      const queueItem = {
+        barcode: barcode.trim(),
+        status: selectedStatus,
+        timestamp: new Date().toISOString(),
+        retryCount: 0
+      };
+      
+      offlineQueue.addToQueue(queueItem);
+      
       // 根据错误类型显示不同的错误消息
-      let errorMessage = '添加失败';
+      let errorMessage = '添加失败，已保存到本地队列等待重试';
       if (error.name === 'AbortError') {
-        errorMessage = '请求超时，请检查网络连接';
+        errorMessage = '请求超时，已保存到本地队列等待重试';
       } else if (error.message.includes('HTTP 4')) {
-        errorMessage = '请求格式错误，请重试';
+        errorMessage = '请求格式错误，已保存到本地队列等待重试';
       } else if (error.message.includes('HTTP 5')) {
-        errorMessage = '服务器错误，请稍后重试';
+        errorMessage = '服务器错误，已保存到本地队列等待重试';
       } else if (error.message.includes('Failed to fetch')) {
-        errorMessage = '网络连接失败，请检查网络';
+        errorMessage = '网络连接失败，已保存到本地队列等待重试';
       }
       
-      showMessage('error', errorMessage);
+      showMessage('warning', errorMessage);
+      
+      // 即使失败也清空输入框，因为已经保存到队列
+      setBarcode('');
+      if (inputRef.current) {
+        inputRef.current.focus();
+      }
     } finally {
       setLoading(false);
       // 延迟重置提交状态，防止过于频繁的提交
@@ -301,16 +343,36 @@ export default function BarcodeManager({ onBarcodeAdded }) {
       <div className="bg-white p-3 rounded-lg shadow-lg">
         <h2 className="text-xl font-bold mb-3 text-gray-800">条码数据收集器</h2>
 
-        {/* 消息提示 */}
+        {/* 消息显示 */}
         {message.text && (
-          <div className={`mb-2 p-2 rounded text-sm ${
+          <div className={`p-3 rounded mb-3 text-sm ${
             message.type === 'success' ? 'bg-green-100 text-green-800' :
+            message.type === 'warning' ? 'bg-yellow-100 text-yellow-800' :
             message.type === 'error' ? 'bg-red-100 text-red-800' :
             'bg-blue-100 text-blue-800'
           }`}>
             {message.text}
           </div>
         )}
+
+        {/* 网络状态和队列状态指示器 */}
+        <div className="mb-3 flex gap-2 text-xs">
+          <div className={`px-2 py-1 rounded flex items-center gap-1 ${
+            isOnline ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
+          }`}>
+            <div className={`w-2 h-2 rounded-full ${
+              isOnline ? 'bg-green-500' : 'bg-red-500'
+            }`}></div>
+            {isOnline ? '在线' : '离线'}
+          </div>
+          
+          {queueStats.totalItems > 0 && (
+            <div className="px-2 py-1 rounded bg-yellow-100 text-yellow-800 flex items-center gap-1">
+              <div className="w-2 h-2 rounded-full bg-yellow-500"></div>
+              队列中: {queueStats.totalItems} 条待重试
+            </div>
+          )}
+        </div>
 
         {/* 条码输入表单 */}
         <form onSubmit={addBarcode} className="mb-3">
