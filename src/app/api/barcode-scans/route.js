@@ -112,6 +112,10 @@ export async function PUT(request) {
         default:
           return NextResponse.json({ error: '无效的状态值' }, { status: 400 })
       }
+
+      // Update last_scan_time and current_status so the item sorts to the top
+      updateData.last_scan_time = now
+      updateData.current_status = data.status
       
       const { data: barcodeScan, error } = await supabase
         .from('barcode_scans')

@@ -76,10 +76,10 @@ export async function GET(request) {
         
         const { data: todayBarcodes, error: todayListError } = await supabase
           .from('barcode_scans')
-          .select('id, barcode_data, created_at, device_port, current_status')
+          .select('id, barcode_data, created_at, last_scan_time, device_port, current_status')
           .gte('created_at', `${todayStrForList}T00:00:00`)
           .lte('created_at', `${todayStrForList}T23:59:59.999`)
-          .order('created_at', { ascending: false });
+          .order('last_scan_time', { ascending: false });
         
         if (todayListError) {
           console.error('Error fetching today list:', todayListError);
@@ -90,7 +90,7 @@ export async function GET(request) {
         const formattedTodayBarcodes = todayBarcodes?.map(barcode => ({
           id: barcode.id,
           barcode: barcode.barcode_data,
-          scannedAt: barcode.created_at,
+          scannedAt: barcode.last_scan_time || barcode.created_at,
           device_port: barcode.device_port,
           status: barcode.current_status
         })) || [];
@@ -182,8 +182,8 @@ export async function GET(request) {
         const recentLimit = limit ? parseInt(limit) : 10;
         const { data: recentBarcodes, error: recentError } = await supabase
           .from('barcode_scans')
-          .select('id, barcode_data, created_at, current_status')
-          .order('created_at', { ascending: false })
+          .select('id, barcode_data, created_at, last_scan_time, current_status')
+          .order('last_scan_time', { ascending: false })
           .limit(recentLimit);
         
         if (recentError) {
@@ -195,7 +195,7 @@ export async function GET(request) {
         const formattedBarcodes = recentBarcodes?.map(barcode => ({
           id: barcode.id,
           barcode: barcode.barcode_data,
-          scannedAt: barcode.created_at,
+          scannedAt: barcode.last_scan_time || barcode.created_at,
           status: barcode.current_status
         })) || [];
         
@@ -206,7 +206,7 @@ export async function GET(request) {
         const { data: allBarcodes, error: allError } = await supabase
           .from('barcode_scans')
           .select('*')
-          .order('created_at', { ascending: false })
+          .order('last_scan_time', { ascending: false })
           .limit(defaultLimit);
         
         if (allError) {
@@ -218,7 +218,7 @@ export async function GET(request) {
         const formattedAllBarcodes = allBarcodes?.map(barcode => ({
           id: barcode.id,
           barcode: barcode.barcode_data,
-          scannedAt: barcode.created_at,
+          scannedAt: barcode.last_scan_time || barcode.created_at,
           device_port: barcode.device_port,
           status: barcode.current_status
         })) || [];
